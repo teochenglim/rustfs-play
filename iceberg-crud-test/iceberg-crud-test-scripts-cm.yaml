@@ -1,0 +1,266 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iceberg-crud-test-scripts
+data:
+  setup.sh: |
+    #!/bin/bash
+    set -e
+
+    echo "📦 Installing dependencies..."
+    pip install -q 'pyiceberg[s3fs,duckdb,sql-sqlite]' pandas pyarrow s3fs sqlalchemy awscli
+
+    echo "🔐 Configuring AWS credentials..."
+    export AWS_ACCESS_KEY_ID=${S3_ACCESS_KEY}
+    export AWS_SECRET_ACCESS_KEY=${S3_SECRET_KEY}
+
+    echo "🪣 Creating S3 bucket..."
+    aws s3 mb s3://${S3_BUCKET} --endpoint-url ${S3_ENDPOINT} 2>&1 || echo "ℹ️  Bucket may already exist"
+
+    echo "✅ Setup complete"
+
+  test_iceberg_crud.py: |
+    #!/usr/bin/env python3
+    """Iceberg CRUD Test with PyIceberg on RustFS"""
+
+    import sys, os
+    from datetime import datetime
+    import pandas as pd
+    import pyarrow as pa
+    from pyiceberg.catalog import load_catalog
+    from pyiceberg.schema import Schema
+    from pyiceberg.types import NestedField, IntegerType, StringType, TimestampType
+
+    S3_ENDPOINT = os.getenv("S3_ENDPOINT")
+    S3_ACCESS_KEY = os.getenv("S3_ACCESS_KEY")
+    S3_SECRET_KEY = os.getenv("S3_SECRET_KEY")
+    S3_BUCKET = os.getenv("S3_BUCKET")
+
+    def convert_to_iceberg_schema(arrow_table):
+        """Convert PyArrow table to match Iceberg schema requirements"""
+        schema = arrow_table.schema
+        new_fields = []
+        for field in schema:
+            if pa.types.is_timestamp(field.type) and field.type.unit == 'ns':
+                new_type = pa.timestamp('us', tz=field.type.tz)
+            elif pa.types.is_int64(field.type):
+                new_type = pa.int32()
+            else:
+                new_type = field.type
+            new_fields.append(pa.field(field.name, new_type, nullable=False))
+        return arrow_table.cast(pa.schema(new_fields))
+
+    class IcebergCRUDTest:
+        def __init__(self, s3_endpoint, access_key, secret_key, bucket):
+            print(f"🔧 Initializing PyIceberg with RustFS backend...")
+            print(f"   Endpoint: {s3_endpoint}")
+            print(f"   Bucket: {bucket}")
+
+            self.catalog = load_catalog("default", **{
+                "type": "sql",
+                "uri": f"sqlite:////tmp/{bucket}_catalog.db",
+                "warehouse": f"s3://{bucket}/warehouse",
+                "s3.endpoint": s3_endpoint,
+                "s3.access-key-id": access_key,
+                "s3.secret-access-key": secret_key,
+                "s3.path-style-access": "true",
+            })
+
+            self.namespace = "default"
+            self.bucket = bucket
+            print(f"✅ Catalog initialized\n")
+
+        def create_namespace(self):
+            print(f"📁 Creating namespace '{self.namespace}'...")
+            try:
+                self.catalog.create_namespace(self.namespace)
+                print(f"✅ Namespace '{self.namespace}' created\n")
+            except Exception as e:
+                print(f"ℹ️  Namespace exists: {e}\n")
+
+        def test_create(self):
+            print("=" * 60)
+            print("TEST 1: CREATE - Creating Iceberg table")
+            print("=" * 60)
+            try:
+                schema = Schema(
+                    NestedField(1, "user_id", IntegerType(), required=True),
+                    NestedField(2, "name", StringType(), required=True),
+                    NestedField(3, "email", StringType(), required=True),
+                    NestedField(4, "score", IntegerType(), required=True),
+                    NestedField(5, "created_at", TimestampType(), required=True),
+                )
+
+                table = self.catalog.create_table(f"{self.namespace}.users", schema=schema)
+                print(f"✅ Table created: {table.location()}")
+
+                df = pd.DataFrame({
+                    'user_id': [1, 2, 3],
+                    'name': ['Alice', 'Bob', 'Charlie'],
+                    'email': ['alice@example.com', 'bob@example.com', 'charlie@example.com'],
+                    'score': [95, 87, 92],
+                    'created_at': [datetime.now()] * 3
+                })
+
+                print("\n📊 Inserting data:")
+                print(df.to_string(index=False))
+                table.append(convert_to_iceberg_schema(pa.Table.from_pandas(df)))
+                print(f"\n✅ Data inserted\n")
+                return True
+            except Exception as e:
+                print(f"\n❌ FAILED: {e}\n")
+                return False
+
+        def test_read(self):
+            print("=" * 60)
+            print("TEST 2: READ - Querying data")
+            print("=" * 60)
+            try:
+                table = self.catalog.load_table(f"{self.namespace}.users")
+                df = table.scan().to_arrow().to_pandas()
+                print("📖 All records:")
+                print(df.to_string(index=False))
+                print(f"\n📖 Filtered (score > 90):")
+                print(df[df['score'] > 90].to_string(index=False))
+                print()
+                return True
+            except Exception as e:
+                print(f"❌ FAILED: {e}\n")
+                return False
+
+        def test_insert(self):
+            print("=" * 60)
+            print("TEST 3: INSERT - Appending records")
+            print("=" * 60)
+            try:
+                table = self.catalog.load_table(f"{self.namespace}.users")
+                new_data = pd.DataFrame({
+                    'user_id': [4, 5],
+                    'name': ['David', 'Eve'],
+                    'email': ['david@example.com', 'eve@example.com'],
+                    'score': [88, 96],
+                    'created_at': [datetime.now()] * 2
+                })
+                print("➕ New data:")
+                print(new_data.to_string(index=False))
+                table.append(convert_to_iceberg_schema(pa.Table.from_pandas(new_data)))
+                total = len(table.scan().to_arrow())
+                print(f"\n✅ Inserted. Total: {total}\n")
+                return True
+            except Exception as e:
+                print(f"❌ FAILED: {e}\n")
+                return False
+
+        def test_update(self):
+            print("=" * 60)
+            print("TEST 4: UPDATE - Modifying records")
+            print("=" * 60)
+            try:
+                table = self.catalog.load_table(f"{self.namespace}.users")
+                print("📝 Updating Bob's score to 100...")
+                table.delete("name = 'Bob'")
+                updated = pd.DataFrame({
+                    'user_id': [2], 'name': ['Bob'], 'email': ['bob@example.com'],
+                    'score': [100], 'created_at': [datetime.now()]
+                })
+                table.append(convert_to_iceberg_schema(pa.Table.from_pandas(updated)))
+                df = table.scan().to_arrow().to_pandas()
+                print(f"\n✅ Updated:")
+                print(df[df['name'] == 'Bob'].to_string(index=False))
+                print()
+                return True
+            except Exception as e:
+                print(f"❌ FAILED: {e}\n")
+                return False
+
+        def test_delete(self):
+            print("=" * 60)
+            print("TEST 5: DELETE - Removing records")
+            print("=" * 60)
+            try:
+                table = self.catalog.load_table(f"{self.namespace}.users")
+                print("🗑️  Deleting Alice (user_id=1)...")
+                table.delete("user_id = 1")
+                df = table.scan().to_arrow().to_pandas()
+                print(f"\n✅ Remaining:")
+                print(df.to_string(index=False))
+                print()
+                return True
+            except Exception as e:
+                print(f"❌ FAILED: {e}\n")
+                return False
+
+        def test_metadata(self):
+            print("=" * 60)
+            print("TEST 6: METADATA - Table info")
+            print("=" * 60)
+            try:
+                table = self.catalog.load_table(f"{self.namespace}.users")
+                print("📋 Metadata:")
+                print(f"   Table ID: {table.metadata.table_uuid}")
+                print(f"   Location: {table.location()}")
+                print(f"   Snapshots: {len(table.metadata.snapshots)}")
+                if table.metadata.snapshots:
+                    latest = table.metadata.snapshots[-1]
+                    print(f"   Latest Snapshot: {latest.snapshot_id}")
+                    print(f"   Time: {datetime.fromtimestamp(latest.timestamp_ms/1000)}")
+                print()
+                return True
+            except Exception as e:
+                print(f"ℹ️  {e}\n")
+                return False
+
+        def test_time_travel(self):
+            print("=" * 60)
+            print("TEST 7: TIME TRAVEL - Historical query")
+            print("=" * 60)
+            try:
+                table = self.catalog.load_table(f"{self.namespace}.users")
+                if len(table.metadata.snapshots) < 2:
+                    print("ℹ️  Need 2+ snapshots\n")
+                    return False
+                snap = table.metadata.snapshots[0]
+                print(f"📅 Snapshot {snap.snapshot_id} @ {datetime.fromtimestamp(snap.timestamp_ms/1000)}")
+                df = table.scan(snapshot_id=snap.snapshot_id).to_arrow().to_pandas()
+                print(f"\n📖 Historical:")
+                print(df.to_string(index=False))
+                print()
+                return True
+            except Exception as e:
+                print(f"ℹ️  {e}\n")
+                return False
+
+    def main():
+        print("\n" + "=" * 60)
+        print("🧊 ICEBERG CRUD TEST WITH PYICEBERG ON RUSTFS")
+        print("=" * 60 + "\n")
+
+        test = IcebergCRUDTest(S3_ENDPOINT, S3_ACCESS_KEY, S3_SECRET_KEY, S3_BUCKET)
+        test.create_namespace()
+
+        results = {
+            'CREATE': test.test_create(),
+            'READ': test.test_read(),
+            'INSERT': test.test_insert(),
+            'UPDATE': test.test_update(),
+            'DELETE': test.test_delete(),
+            'METADATA': test.test_metadata(),
+            'TIME_TRAVEL': test.test_time_travel(),
+        }
+
+        print("=" * 60)
+        print("📊 TEST SUMMARY")
+        print("=" * 60)
+        for name, passed in results.items():
+            print(f"{name:12} : {'✅ PASS' if passed else '❌ FAIL'}")
+
+        passed = sum(results.values())
+        total = len(results)
+        print("=" * 60)
+        print(f"Result: {passed}/{total} tests passed")
+        print("=" * 60 + "\n")
+
+        return 0 if passed == total else 1
+
+    if __name__ == "__main__":
+        sys.exit(main())
