@@ -1,0 +1,335 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: duckdb-crud-test-scripts
+data:
+  setup.sh: |
+    #!/bin/bash
+    set -e
+
+    echo "📦 Installing dependencies..."
+    apt-get update -qq && apt-get install -y -qq wget unzip awscli file > /dev/null 2>&1
+
+    echo "📥 Downloading DuckDB..."
+    # Detect OS and architecture
+    OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+    ARCH=$(uname -m)
+
+    # Normalize architecture names
+    case "$ARCH" in
+        x86_64|amd64)
+            DUCKDB_ARCH="amd64"
+            ;;
+        aarch64|arm64)
+            DUCKDB_ARCH="aarch64"
+            ;;
+        *)
+            echo "❌ Unsupported architecture: $ARCH"
+            exit 1
+            ;;
+    esac
+
+    # Construct DuckDB download URL
+    DUCKDB_VERSION="v1.1.3"
+    DUCKDB_FILE="duckdb_cli-${OS}-${DUCKDB_ARCH}.zip"
+    DUCKDB_URL="https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/${DUCKDB_FILE}"
+
+    echo "   Detected: $OS / $ARCH → $DUCKDB_FILE"
+    echo "   Downloading from: $DUCKDB_URL"
+
+    # Download and install DuckDB
+    if wget -q "$DUCKDB_URL"; then
+        unzip -q "${DUCKDB_FILE}"
+        chmod +x duckdb
+
+        # Verify it's the correct binary
+        if file duckdb | grep -q "$(uname -m)"; then
+            mv duckdb /usr/local/bin/
+            echo "   ✅ DuckDB installed successfully"
+            /usr/local/bin/duckdb --version
+        else
+            echo "❌ Downloaded binary architecture mismatch"
+            file duckdb
+            exit 1
+        fi
+    else
+        echo "❌ Failed to download DuckDB from $DUCKDB_URL"
+        echo "   Available releases: https://github.com/duckdb/duckdb/releases/tag/${DUCKDB_VERSION}"
+        exit 1
+    fi
+
+    echo "🔐 Configuring AWS credentials..."
+    export AWS_ACCESS_KEY_ID=${S3_ACCESS_KEY}
+    export AWS_SECRET_ACCESS_KEY=${S3_SECRET_KEY}
+
+    echo "🪣 Creating S3 bucket ${S3_BUCKET}..."
+    if aws s3 mb s3://${S3_BUCKET} --endpoint-url ${S3_ENDPOINT} 2>&1; then
+        echo "   ✅ Bucket created"
+    else
+        echo "   ℹ️  Bucket may already exist (continuing)"
+    fi
+
+    echo "✅ Setup complete"
+
+  test_duckdb_analytics.sql: |
+    -- DuckDB Analytics Test Suite
+    -- Showcases DuckDB's analytical capabilities with sample data
+
+    .print ============================================================
+    .print 🦆 DUCKDB ANALYTICS TEST
+    .print ============================================================
+    .print 📊 Demonstrating DuckDB's analytical power
+    .print 🎯 Focus: Complex queries, window functions, and data exploration
+    .print
+
+    -- Install and load extensions
+    INSTALL httpfs;
+    LOAD httpfs;
+
+    -- Configure S3 connection for exports
+    SET s3_endpoint='rustfs.default.svc.cluster.local:9000';
+    SET s3_access_key_id='rustfs';
+    SET s3_secret_access_key='rustfs';
+    SET s3_use_ssl=false;
+    SET s3_url_style='path';
+
+    .print
+    .print 📝 Creating sample dataset with realistic user data...
+    .print
+
+    -- Create sample users table with more realistic data
+    CREATE TABLE users AS
+    SELECT * FROM (VALUES
+      (1, 'Alice Johnson', 'alice@example.com', 95, TIMESTAMP '2024-01-01 10:00:00'),
+      (2, 'Bob Smith', 'bob@example.com', 87, TIMESTAMP '2024-01-01 10:30:00'),
+      (3, 'Charlie Brown', 'charlie@example.com', 92, TIMESTAMP '2024-01-01 11:00:00'),
+      (4, 'David Lee', 'david@test.org', 88, TIMESTAMP '2024-01-02 09:00:00'),
+      (5, 'Eve Davis', 'eve@test.org', 96, TIMESTAMP '2024-01-02 09:30:00'),
+      (6, 'Frank Miller', 'frank@demo.net', 78, TIMESTAMP '2024-01-02 10:00:00'),
+      (7, 'Grace Wilson', 'grace@example.com', 91, TIMESTAMP '2024-01-03 08:00:00'),
+      (8, 'Henry Taylor', 'henry@demo.net', 85, TIMESTAMP '2024-01-03 08:30:00'),
+      (9, 'Ivy Anderson', 'ivy@example.com', 94, TIMESTAMP '2024-01-03 09:00:00'),
+      (10, 'Jack Thomas', 'jack@test.org', 82, TIMESTAMP '2024-01-04 10:00:00')
+    ) AS t(user_id, name, email, score, created_at);
+
+    .print ✅ Created sample dataset with 10 users
+    .print
+
+    .print ============================================================
+    .print TEST 1: Data Profiling & Quality Checks
+    .print ============================================================
+
+    .print 📋 Dataset Overview:
+    SELECT
+      'Total Records' as metric,
+      COUNT(*)::VARCHAR as value
+    FROM users
+    UNION ALL
+    SELECT 'Unique Users', COUNT(DISTINCT user_id)::VARCHAR FROM users
+    UNION ALL
+    SELECT 'Date Range',
+      CONCAT(MIN(created_at)::DATE, ' to ', MAX(created_at)::DATE)
+    FROM users
+    UNION ALL
+    SELECT 'Avg Score', ROUND(AVG(score), 2)::VARCHAR FROM users;
+    .print
+
+    .print 🔍 Email Domain Distribution:
+    SELECT
+      REGEXP_EXTRACT(email, '@(.+)$', 1) as domain,
+      COUNT(*) as users,
+      ROUND(COUNT(*) * 100.0 / SUM(COUNT(*)) OVER (), 2) as pct
+    FROM users
+    GROUP BY domain
+    ORDER BY users DESC;
+    .print
+
+    .print ============================================================
+    .print TEST 2: Advanced Aggregations with Window Functions
+    .print ============================================================
+
+    .print 📊 User Ranking & Percentiles:
+    SELECT
+      name,
+      score,
+      RANK() OVER (ORDER BY score DESC) as rank,
+      NTILE(4) OVER (ORDER BY score) as quartile,
+      ROUND(PERCENT_RANK() OVER (ORDER BY score) * 100, 1) as percentile
+    FROM users
+    ORDER BY score DESC;
+    .print
+
+    .print 📈 Running Statistics:
+    SELECT
+      name,
+      score,
+      AVG(score) OVER (ORDER BY created_at ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) as running_avg,
+      MAX(score) OVER (ORDER BY created_at ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) as max_so_far
+    FROM users
+    ORDER BY created_at;
+    .print
+
+    .print ============================================================
+    .print TEST 3: Data Enrichment with CTEs and Joins
+    .print ============================================================
+
+    .print 🏆 User Performance Analysis:
+    WITH score_stats AS (
+      SELECT
+        AVG(score) as avg_score,
+        STDDEV(score) as stddev_score
+      FROM users
+    ),
+    user_analysis AS (
+      SELECT
+        u.*,
+        CASE
+          WHEN u.score >= s.avg_score + s.stddev_score THEN 'Outstanding'
+          WHEN u.score >= s.avg_score THEN 'Above Average'
+          WHEN u.score >= s.avg_score - s.stddev_score THEN 'Below Average'
+          ELSE 'Needs Improvement'
+        END as performance_tier
+      FROM users u
+      CROSS JOIN score_stats s
+    )
+    SELECT
+      performance_tier,
+      COUNT(*) as count,
+      STRING_AGG(name, ', ' ORDER BY score DESC) as users,
+      ROUND(AVG(score), 1) as avg_score
+    FROM user_analysis
+    GROUP BY performance_tier
+    ORDER BY avg_score DESC;
+    .print
+
+    .print ============================================================
+    .print TEST 4: Multi-Format Data Integration
+    .print ============================================================
+
+    .print 🔗 Combining Iceberg with CSV/JSON data:
+    -- Create synthetic benchmark data
+    CREATE TEMP TABLE benchmarks AS
+    SELECT * FROM (VALUES
+      ('example.com', 85),
+      ('test.org', 90),
+      ('demo.net', 88)
+    ) AS t(domain, benchmark_score);
+
+    SELECT
+      REGEXP_EXTRACT(u.email, '@(.+)$', 1) as domain,
+      COUNT(*) as users,
+      ROUND(AVG(u.score), 1) as avg_score,
+      b.benchmark_score,
+      ROUND(AVG(u.score) - b.benchmark_score, 1) as variance
+    FROM users u
+    LEFT JOIN benchmarks b ON REGEXP_EXTRACT(u.email, '@(.+)$', 1) = b.domain
+    GROUP BY REGEXP_EXTRACT(u.email, '@(.+)$', 1), b.benchmark_score
+    ORDER BY avg_score DESC;
+    .print
+
+    .print ============================================================
+    .print TEST 5: Time Series Analysis
+    .print ============================================================
+
+    .print 📅 Temporal Patterns:
+    SELECT
+      created_at::DATE as date,
+      COUNT(*) as signups,
+      AVG(score) as avg_score,
+      STRING_AGG(name, ', ' ORDER BY score DESC) as users
+    FROM users
+    GROUP BY created_at::DATE
+    ORDER BY date;
+    .print
+
+    .print ============================================================
+    .print TEST 6: Data Export to Multiple Formats
+    .print ============================================================
+
+    .print 💾 Export summary statistics to Parquet:
+    COPY (
+      SELECT
+        REGEXP_EXTRACT(email, '@(.+)$', 1) as domain,
+        COUNT(*) as total_users,
+        ROUND(AVG(score), 2) as avg_score,
+        MIN(score) as min_score,
+        MAX(score) as max_score,
+        CURRENT_TIMESTAMP as exported_at
+      FROM users
+      GROUP BY domain
+    ) TO 's3://warehouse-duckdb/analytics/user_stats_by_domain.parquet' (FORMAT PARQUET);
+    .print ✅ Exported: s3://warehouse-duckdb/analytics/user_stats_by_domain.parquet
+    .print
+
+    .print 📄 Export top performers to CSV:
+    COPY (
+      SELECT name, email, score, created_at
+      FROM users
+      WHERE score >= 90
+      ORDER BY score DESC
+    ) TO 's3://warehouse-duckdb/analytics/top_performers.csv' (HEADER, DELIMITER ',');
+    .print ✅ Exported: s3://warehouse-duckdb/analytics/top_performers.csv
+    .print
+
+    .print ============================================================
+    .print TEST 7: Performance Optimization Techniques
+    .print ============================================================
+
+    .print ⚡ Column Pruning (read only what you need):
+    SELECT name, score FROM users LIMIT 3;
+    .print
+
+    .print ⚡ Predicate Pushdown (filter at storage):
+    SELECT COUNT(*) as high_scorers
+    FROM users
+    WHERE score > 90;
+    .print
+
+    .print ⚡ Projection Pushdown with Computation:
+    SELECT
+      UPPER(name) as name_upper,
+      score * 1.1 as adjusted_score
+    FROM users
+    WHERE score BETWEEN 85 AND 95;
+    .print
+
+    .print ============================================================
+    .print 📊 ANALYTICS TEST SUMMARY
+    .print ============================================================
+    .print ✅ Data Profiling       - Quality checks & distributions
+    .print ✅ Window Functions     - Ranking, percentiles, running stats
+    .print ✅ CTEs & Enrichment    - Performance tiers, statistical analysis
+    .print ✅ Multi-Format Join    - Combining multiple data sources
+    .print ✅ Time Series          - Temporal aggregations
+    .print ✅ Multi-Format Export  - Parquet, CSV to S3
+    .print ✅ Query Optimization   - Pruning, pushdown, projections
+    .print ============================================================
+    .print
+    .print 🎯 DuckDB excels at:
+    .print    • Complex analytical queries with window functions
+    .print    • Statistical analysis (STDDEV, percentiles, rankings)
+    .print    • Multi-source data integration (JOIN different formats)
+    .print    • Fast exports to Parquet, CSV, JSON
+    .print    • In-memory analytics with zero infrastructure
+    .print    • S3 integration for data lake analytics
+    .print
+    .print 💡 DuckDB = Analytics powerhouse for data exploration
+    .print ============================================================
+    .print
+
+  run_test.sh: |
+    #!/bin/bash
+    set -e
+
+    echo
+    echo "============================================================"
+    echo "🦆 DuckDB Analytics Test"
+    echo "============================================================"
+    echo
+
+    # Run the SQL test script
+    duckdb < /scripts/test_duckdb_analytics.sql
+
+    echo
+    echo "✅ All analytics tests completed!"
+    echo

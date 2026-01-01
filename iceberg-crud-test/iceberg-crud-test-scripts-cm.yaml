@@ -59,7 +59,7 @@ data:
             self.catalog = load_catalog("default", **{
                 "type": "sql",
                 "uri": f"sqlite:////tmp/{bucket}_catalog.db",
-                "warehouse": f"s3://{bucket}/warehouse",
+                "warehouse": f"s3://{bucket}",
                 "s3.endpoint": s3_endpoint,
                 "s3.access-key-id": access_key,
                 "s3.secret-access-key": secret_key,
